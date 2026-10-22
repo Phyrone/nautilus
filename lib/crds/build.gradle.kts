@@ -27,8 +27,11 @@ java {
 
 tasks {
     named("crd2java") {
-        // The generator never removes classes of CRDs/fields that no longer exist
-        doFirst { delete(crdClassedDir) }
+        val outputDir = crdClassedDir.get().asFile
+        // The generator never removes classes of CRDs/fields that no longer exist.
+        // Delete via java.io instead of Project.delete so the action stays
+        // serializable for the configuration cache.
+        doFirst { outputDir.deleteRecursively() }
     }
     compileJava {
         dependsOn("crd2java")

@@ -29,11 +29,29 @@ dependencies {
 
 jib {
     from {
+        image = "eclipse-temurin:21-jre"
+        platforms {
+            platform {
+                os = "linux"
+                architecture = "amd64"
+            }
+            platform {
+                os = "linux"
+                architecture = "arm64"
+            }
+        }
     }
     container {
+        mainClass = "de.phyrone.nautilus.builder.BuilderMain"
     }
 }
 
 ktlint {
     ignoreFailures.set(true)
+}
+
+// The Jib Gradle plugin accesses Task.project at execution time, which the
+// configuration cache does not support yet.
+tasks.matching { it.name.startsWith("jib") }.configureEach {
+    notCompatibleWithConfigurationCache("Jib does not support the configuration cache")
 }

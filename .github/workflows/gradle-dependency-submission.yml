@@ -10,13 +10,17 @@ permissions:
 jobs:
   dependency-submission:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout sources
         uses: actions/checkout@v5
-      - name: Setup Java
-        uses: actions/setup-java@v5
+      - name: Setup JVM
+        uses: ./.github/actions/setup-jvm
         with:
-          distribution: 'temurin'
-          java-version: 21
+          # Only restores the cache; the build workflow owns cache writes
+          cache-read-only: 'true'
       - name: Generate and submit dependency graph
         uses: gradle/actions/dependency-submission@v4
+        with:
+          # The dependency-submission task is not configuration-cache compatible
+          additional-arguments: --no-configuration-cache

@@ -56,3 +56,9 @@ jib {
 ktlint {
     ignoreFailures.set(true)
 }
+
+// The Jib Gradle plugin accesses Task.project at execution time, which the
+// configuration cache does not support yet.
+tasks.matching { it.name.startsWith("jib") }.configureEach {
+    notCompatibleWithConfigurationCache("Jib does not support the configuration cache")
+}
