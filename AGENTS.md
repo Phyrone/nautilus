@@ -116,7 +116,11 @@ There is no local dev-cluster setup yet.
 [Gitmoji](https://gitmoji.dev/) followed by an imperative summary, e.g.
 `✨ Add MinecraftProxyFleet reconciler`, `🐛 Fix PVC claim of persistent servers`,
 `⬆️ Update kube to v4.3`, `💥 Replace MinecraftServer replicas with fleets`.
-Renovate handles dependency updates.
+No Conventional Commits type or scope. Renovate handles dependency updates.
+
+Agents follow the [`committing`](.agents/skills/committing/SKILL.md) skill: the emoji table,
+the message shape and the authorship rules (`Co-Authored-By` when a person is in the loop, the
+agent as author for unattended runs).
 
 ## License
 
