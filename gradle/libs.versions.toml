@@ -2,7 +2,7 @@
 
 # Gradle Plugins
 protobuf-plugin-version = "0.10.0"
-jib-plugin-version = "3.5.4"
+jib-plugin-version = "3.5.6"
 versions-plugin-version = "0.64.0"
 shadow-plugin-version = "9.6.1"
 ktlint-plugin-version = "14.2.0"
