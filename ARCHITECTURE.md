@@ -71,6 +71,8 @@ networks.
 | Task (dynamic services)         | `MinecraftServerFleet`, `MinecraftProxyFleet`                   |
 | Static service                  | `MinecraftServer` (persistent)                                  |
 | Template (local, S3, …)         | `MinecraftTemplate` (git, OCI, ConfigMap)                       |
+| Local template storage, editing | `workspace`: built-in git repos, web UI + SFTP, save = commit   |
+| Copy a service to its template  | `MinecraftEditSession`                                          |
 | Group configuration             | Cluster defaults + ordered template layers                      |
 | Service (`Lobby-1`)             | Pod (`lobby-1`)                                                 |
 | Bridge module / Driver API      | Java agent API (player & service API) + NATS (channel messages) |
@@ -108,6 +110,7 @@ networks.
 | `provisioner` | Rust         | `services/provisioner` | Init container in every server/proxy pod: prepares the data volume and the launch arguments, then exits. |
 | `agent`       | Kotlin       | `services/agent`       | Generic Java agent attached to every server/proxy JVM. Starts the server, owns the lifecycle, collects JVM metrics, serves the pod's endpoint (ConnectRPC server), reaches Kubernetes through the gateway and provides the Java/Kotlin API. See [Agent](#agent). |
 | platform plugins | Kotlin    | `services/agent/{paper,velocity}` | Thin adapters: register the platform's features, services and metrics with the agent API and report readiness. The Paper plugin must be Folia-safe. |
+| `workspace`   | Rust         | `services/workspace`\* | Optional. Hosts the built-in template repositories (git, LFS), drafts, SFTP, and saves edit sessions; also runs as the sidecar of edit-session pods. See [Workspace](#workspace). |
 | `webui`       | TypeScript (SvelteKit) | `services/webui`\* | Optional web interface for admins. Calls the Kubernetes API (custom resources) and the Nautilus APIs directly. See [Web UI](#web-ui). |
 | protocol      | Protobuf, ConnectRPC | `proto/`       | All RPC contracts (agent server API, gateway API). ConnectRPC is gRPC-compatible. JVM code is generated with buf, Rust code in `build.rs`. |
 
@@ -127,8 +130,9 @@ fight over the same CRDs.
 | Part              | Role                                                         | Core | Without it                                 |
 |-------------------|--------------------------------------------------------------|------|--------------------------------------------|
 | operator, builder, gateway | Control plane                                       | yes  | —                                          |
-| OCI registry      | Server images built by the builder                           | yes  | Admins bring their own registry            |
+| OCI registry (zot) | Server images built by the builder                          | yes  | Admins bring their own registry            |
 | NATS + JetStream  | Messaging between agents and the control plane               | yes  | Admins bring their own NATS                |
+| `workspace`       | Built-in template repositories, SFTP, edit sessions          | no   | Templates from external git repos or OCI images; no edit sessions |
 | `webui`           | Web interface                                                | no   | Manage with `kubectl` / GitOps             |
 | CloudNativePG     | PostgreSQL: web UI accounts, PostgreSQL data services        | no   | Existing CloudNativePG or an external PostgreSQL for the web UI; no PostgreSQL data services |
 | mariadb-operator  | MariaDB data services                                        | no   | Existing mariadb-operator, or no MariaDB data services |
@@ -150,6 +154,7 @@ API group `nautilus.phyrone.de`, version `v1alpha1`. All resources are namespace
 | `MinecraftServer`      | A single named, persistent server (e.g. survival), backed by a Pod and a PVC.                                  |
 | `MinecraftTemplate`    | A reusable layer of files: git or OCI (baked in at build time), or ConfigMap (applied at runtime).             |
 | `MinecraftBuild`       | One image build: the inputs, the resolved lock and the resulting image digest. Created by the operator.        |
+| `MinecraftEditSession` | A server outside any fleet for editing one template in-game; saving commits its changes. See [Edit sessions](#edit-sessions). |
 | `MinecraftDataService` | A database for plugins (PostgreSQL, MariaDB, Valkey), bound to networks, fleets or servers. See [Data services](#data-services). |
 
 Every fleet and server references its network via `spec.cluster`. Every resource reports
@@ -226,11 +231,73 @@ and cluster defaults reference templates in order; later layers win.
 
 | Source      | Applied        | Use                                                                   |
 |-------------|----------------|-----------------------------------------------------------------------|
-| `git`       | at build time  | Repo + ref + path. Version control, review, users' own workflows.    |
-| `oci`       | at build time  | An image pushed by the user's own pipeline. Recommended for large content like worlds. |
+| `git`       | at build time  | The default. A built-in repository (see [Workspace](#workspace)) or any external repo + ref + path. |
+| `oci`       | at build time  | For advanced users: an image pushed by their own CI/CD pipeline.     |
 | `configMap` | at runtime     | Small text configs. Changes apply without a rebuild.                  |
 
-Pods never clone git or fetch templates themselves.
+A `git` template without a URL uses the built-in repository of the same name, created on
+demand. Pods never clone git or fetch templates themselves.
+
+### Workspace
+
+The built-in way to manage templates, modelled on CloudNet's local templates: admins edit
+files as in a plain file system, and the only extra step is **saving**. The `workspace`
+service hosts:
+
+- **Git repositories**, one per built-in template, on its own volume. Advanced users can
+  clone and push them directly (git over HTTP).
+- **A draft per template** — a working tree, editable through the web UI and over **SFTP**.
+  The web UI shows the unsaved changes; *Save* commits them (author = the signed-in user,
+  optional message), *Discard* resets the draft. If the branch moved in the meantime (a direct
+  push), the save is rebased, and fails with the conflicting paths if that is not possible.
+- **An LFS server.** World files (`region/*.mca`, …) are stored through LFS automatically
+  (the workspace manages `.gitattributes`), so the repository history does not grow with
+  every world save; LFS stores each file content-addressed, so changing one region file
+  stores one new region file.
+
+After a save, the workspace tells the operator about the new commit (an annotation on the
+`MinecraftTemplate`), the operator creates a new `MinecraftBuild`, and the change rolls out
+like any other image change (see [Rollouts](#rollouts)).
+
+The workspace is optional (installed by default). Without it, templates come from external
+git repositories or OCI images; nothing in the core depends on it. It is stateful (a single
+replica with a volume) — the one place where template content lives outside CRDs and
+external repositories, so its volume must be backed up, or each repository mirrored to an
+external remote.
+
+### Edit sessions
+
+Some changes need the running game — building on a map, placing NPCs, configuring a plugin
+in-game. A `MinecraftEditSession` starts a server for editing one template:
+
+- It runs the same stack as a server or fleet it is based on (same build inputs), so the
+  editor sees what players will see. The session records the template commit it started
+  from.
+- It is **not part of a fleet**: never scaled, never drained, not in a fleet's pool. It is
+  registered on its network's proxies under its own name, for the admins who edit it, and
+  keeps its data on a PVC until the session is deleted.
+- Its `/data` is also reachable over SFTP (the workspace sidecar in the session's pod), so
+  in-game and file edits go into the same save.
+- **Save** commits the session's changes to the template, like a draft:
+  1. the workspace asks the agent to flush and pause world saving (`save-all flush`,
+     `save-off`; the Paper plugin does this Folia-safe);
+  2. the sidecar diffs `/data` against the provisioner's manifest: changed and new files go
+     to the edited template, files of other layers, installed software and plugins are
+     never committed, and server-generated files (logs, caches, `session.lock`, …) are
+     excluded by a default ignore list plus the template's `.gitignore`;
+  3. it commits on top of the session's base commit and pushes (rebasing as for drafts);
+  4. the agent resumes world saving.
+
+  The session keeps running and can be saved again. Saving produces a new template version
+  and a new build, so fleets using the template pick up the edited map as they roll over.
+  A persistent server only gets a template's world when its PVC is first filled — the
+  provisioner never touches server-written data — so an edited map does not reach existing
+  persistent worlds (see [Open questions](#open-questions)).
+- Deleting a session deletes its PVC — it only holds a working copy. The web UI warns
+  about unsaved changes first.
+
+A session can edit a template from any `git` source the workspace can push to; `oci`
+templates are read-only.
 
 Server software, plugins, the Java agent and the platform plugins are **not** template
 content. They are declared in
@@ -278,8 +345,8 @@ main container  java @argfile image: <build>@<digest>   volume /data
 The **provisioner** runs from the same image as the server, so it can see the baked files.
 It:
 
-1. **Syncs** the baked server tree from the image into `/data`. For persistent servers it
-   keeps a manifest of the files it manages: managed files (jars, template configs) are
+1. **Syncs** the baked server tree from the image into `/data`. For persistent servers and
+   edit sessions it keeps a manifest of the files it manages, and which layer each comes from: managed files (jars, template configs) are
    updated or removed, the world and other server-written data are never touched.
 2. **Applies runtime layers** (ConfigMaps).
 3. **Patches configs** declaratively: set keys in `.properties`/YAML/TOML, replace
@@ -315,7 +382,8 @@ several builder replicas**:
 
 ### Registry
 
-Nautilus ships its own registry, deployed by the Helm chart by default. The builder pushes
+Nautilus ships its own registry, [zot](https://zotregistry.dev/), deployed by the Helm chart
+by default. The builder pushes
 to it and the kubelet on every node pulls from it. Admins can opt out and configure their
 own registry instead (credentials for pushing, `imagePullSecrets` for pulling).
 
@@ -356,6 +424,8 @@ nodes (see [Open questions](#open-questions)).
 | Data                                                    | Stored in                                   |
 |---------------------------------------------------------|---------------------------------------------|
 | Desired state (networks, fleets, servers, templates)    | CRDs (etcd)                                 |
+| Template content                                        | Git repositories (built-in or external), OCI images, ConfigMaps |
+| Unsaved template edits                                  | Workspace drafts, edit-session PVCs         |
 | Lifecycle state (low frequency)                         | Pod labels/conditions (etcd), via the gateway |
 | Live data of one server (players, TPS, …)               | That server's agent, served on request      |
 | Shared live data (e.g. player → server)                 | NATS JetStream key/value                    |
@@ -518,10 +588,12 @@ Proposed model:
    events.
 6. **Web UI** — accounts (better-auth), manage networks, fleets, servers and templates; live
    state, consoles.
-7. **Data services** — `MinecraftDataService` for PostgreSQL, MariaDB and Valkey, bindings,
+7. **Workspace** — built-in template repositories with LFS, drafts in the web UI and over
+   SFTP, save = commit, `MinecraftEditSession`.
+8. **Data services** — `MinecraftDataService` for PostgreSQL, MariaDB and Valkey, bindings,
    credentials placeholders, creation from the web UI.
-8. **Later** — world backups, template write-back, MOTD/maintenance on the proxy, more
-   platforms, CLI, extension points for the ecosystem (designed once the base works).
+9. **Later** — world backups, MOTD/maintenance on the proxy, more platforms, CLI, extension
+   points for the ecosystem (designed once the base works).
 
 ## Current state
 
@@ -543,9 +615,8 @@ Where the code stands relative to the target (last reviewed 2026-09-29):
 
 ## Open questions
 
-- **Registry exposure:** how the bundled registry is reachable from the nodes (e.g. hostPort
-  plus a containerd mirror config, or NodePort/Ingress with TLS), and which registry to
-  bundle (e.g. zot).
+- **Registry exposure:** how the bundled zot registry is reachable from the nodes (e.g.
+  hostPort plus a containerd mirror config, or NodePort/Ingress with TLS).
 - **Agent API:** who may call it (operator, other agents, admins, external tools), and how
   callers are authenticated.
 - **NATS authentication:** how agents authenticate to NATS without shared secrets — e.g.
@@ -558,5 +629,13 @@ Where the code stands relative to the target (last reviewed 2026-09-29):
 - **Data service model:** CRD naming and shape; one shared `MinecraftDataService` with many
   databases (proposed) vs. one server per binding.
 - Allocation API shape: an agent/gateway call, or also a `MinecraftServerAllocation` resource?
-- Template write-back (save a running server as a new template version, e.g. a map builder)?
-- Worlds: plain template content, or their own concept with reset/persist policies?
+- Worlds: plain template content, or their own concept with reset/persist policies? Today an
+  edited template world never reaches an existing persistent server — should a persistent
+  server be able to take a new template world (replace, keeping a backup), or be edited in
+  place (e.g. maintenance mode plus SFTP on the server itself)?
+- **Workspace authentication:** SFTP and git logins use web UI accounts (keys and tokens
+  managed there) — what do admins use when the web UI is disabled (e.g. keys from a Secret)?
+- **Drafts:** one shared draft per template (proposed, like CloudNet), or one per user?
+- **LFS retention:** when are LFS objects no longer referenced by kept history deleted?
+- **Edit session access:** how the proxies restrict an edit session to its editors (a
+  permission checked by the Velocity plugin?).
