@@ -279,7 +279,7 @@ async fn reconcile_deployment(
                 owner_references: Some(vec![owner]),
                 ..Default::default()
             },
-            spec: Some(DeploymentSpec {
+            spec: DeploymentSpec {
                 template: pod_template(name, namespace, minecraft_server, false),
                 replicas: Some(replicas),
                 strategy: minecraft_server.spec.deployment_strategy.clone(),
@@ -288,7 +288,7 @@ async fn reconcile_deployment(
                     ..Default::default()
                 },
                 ..Default::default()
-            }),
+            },
             ..Default::default()
         };
 
@@ -352,7 +352,7 @@ async fn reconcile_stateful_set(
                 owner_references: Some(vec![owner]),
                 ..Default::default()
             },
-            spec: Some(StatefulSetSpec {
+            spec: StatefulSetSpec {
                 replicas: Some(minecraft_server.spec.replicas.unwrap_or(1)),
                 update_strategy: strategy,
                 selector: LabelSelector {
@@ -362,7 +362,7 @@ async fn reconcile_stateful_set(
                 template: pod_template(name, namespace, minecraft_server, true),
                 ordinals: Some(StatefulSetOrdinals { start: Some(1) }),
                 ..Default::default()
-            }),
+            },
             ..Default::default()
         };
 

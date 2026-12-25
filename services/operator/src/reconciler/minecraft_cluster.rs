@@ -175,7 +175,7 @@ async fn get_download_proxy(
             owner_references: Some(vec![owner_reference]),
             ..Default::default()
         },
-        spec: Some(DeploymentSpec {
+        spec: DeploymentSpec {
             replicas: Some(1),
             selector: LabelSelector {
                 match_labels: Some(selector_labels.clone()),
@@ -204,7 +204,7 @@ async fn get_download_proxy(
                 }),
             },
             ..Default::default()
-        }),
+        },
         ..Default::default()
     };
     let squid_service = Service {
