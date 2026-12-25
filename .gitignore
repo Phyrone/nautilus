@@ -1,6 +1,7 @@
 .idea
 .kotlin
 /target
+.archify/
 ### Java template
 # Compiled class file
 *.class
