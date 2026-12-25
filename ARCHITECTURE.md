@@ -20,39 +20,40 @@ Both kinds of networks are first-class:
 - **Static networks** — a few long-lived, persistent servers behind a proxy.
 - **Dynamic networks** — lobbies and many short-lived minigame servers that scale with demand.
 
-**Batteries included.** Kubernetes itself is modular; Nautilus is not meant to be assembled
-by hand. One Helm chart installs a complete platform — registry, messaging, web UI, databases
-for plugins — and every part beyond the core can be switched off. Nautilus is also meant to
-be the base of a small ecosystem of plugins and tools built on its APIs.
+**An integrated platform.** Kubernetes itself is modular; Nautilus is not meant to be assembled
+by hand. One Helm chart installs a complete platform — registry, messaging, web UI, template
+workspace, databases for plugins — and its parts are built to rely on each other. Nautilus is
+also meant to be the base of a small ecosystem of plugins and tools built on its APIs.
 
 ## Principles
 
 1. **Desired state lives in CRDs, and only there.** No external config database. Everything
    Nautilus creates can be rebuilt from the custom resources (GitOps-friendly).
-2. **Live state never goes to etcd.** High-frequency data (players, counters) stays in the
-   agents, which serve it on request, or in NATS. Only low-frequency lifecycle transitions
-   are written to Kubernetes objects. See [Where data lives](#where-data-lives).
-3. **The gateway is stateless.** It holds nothing but caches, so it scales horizontally and
-   any replica can serve any request.
-4. **The operator manages pods directly for fleets.** Deployments cannot know which pods are
-   busy; lifecycle-aware scaling is the core of Nautilus.
-5. **Agents never talk to Kubernetes directly.** Their only path to the Kubernetes API is the
-   gateway; their only other outbound connection is NATS. The JVM contains no Kubernetes
-   client and agent pods need no RBAC. Agents are themselves servers: the control plane
-   calls them.
+2. **Every running server and proxy is a resource, and its status shows what it is doing.**
+   State, player count and online players are in the status, so `kubectl`, the web UI and the
+   operator all see the same thing. Player updates are batched, and high-frequency data (TPS,
+   memory) stays out of etcd. See [Where data lives](#where-data-lives).
+3. **Pods report their own status.** The sidecar in each pod writes the status of the resource
+   the pod belongs to. The operator decides what should run; it is not a relay for what is
+   running. Registration on the proxies and status keep working while the operator is down.
+4. **The operator manages pods directly.** Deployments cannot know which pods are busy;
+   lifecycle-aware scaling is the core of Nautilus.
+5. **The server JVM holds no platform credentials.** Third-party plugins run in it and can read
+   whatever it can. The Kubernetes token and the NATS credentials are mounted only into the
+   sidecar; the Java agent talks to nothing but the sidecar, over localhost. What the server
+   itself needs — the forwarding secret, its bound databases — is unavoidably visible to it.
 6. **Pods never download at startup.** Server software, plugins, the agent and templates are
    baked into an image by the builder. Pods only pull images; the kubelet caches them.
 7. **Rust by default, Kotlin where the JVM ecosystem is needed** — the Java agent and
    platform plugins (they run inside the server) and the builder (Jib, JGit). The web UI is
    TypeScript (SvelteKit).
-8. **Batteries included, opt-out.** Everything is installed by default; everything beyond
-   the core can be disabled, or replaced by an existing installation (e.g. a CloudNativePG
-   the cluster already runs). The core does not depend on the optional parts — it never
-   assumes the web UI or a database exists.
-9. **The core runs without a database.** Operator, builder and gateway keep no data outside
-   CRDs, agents and NATS. PostgreSQL (CloudNativePG) is only used by optional parts: the web
-   UI (accounts), PostgreSQL data services and features whose data is neither desired nor
-   live state (history, audit, …).
+8. **Integrated, not assembled.** Operator, builder, registry, NATS, workspace and web UI are
+   one platform: they are installed together and may rely on each other. Only the database
+   engines for plugins are optional. Third-party parts can be replaced by an existing
+   installation (e.g. a CloudNativePG the cluster already runs).
+9. **Integrated does not mean fragile.** Starting servers from existing images and letting
+   players join must keep working when the web UI, the workspace, PostgreSQL or NATS is down.
+   Losing one of them costs its own features, not the network.
 
 ## Scope
 
@@ -69,12 +70,12 @@ networks.
 |---------------------------------|-----------------------------------------------------------------|
 | Node / cluster of nodes         | Kubernetes + `operator`                                         |
 | Task (dynamic services)         | `MinecraftServerFleet`, `MinecraftProxyFleet`                   |
-| Static service                  | `MinecraftServer` (persistent)                                  |
+| Static service                  | `MinecraftServer` created by an admin (persistent)              |
 | Template (local, S3, …)         | `MinecraftTemplate` (git, OCI, ConfigMap)                       |
 | Local template storage, editing | `workspace`: built-in git repos, web UI + SFTP, save = commit   |
 | Copy a service to its template  | `MinecraftEditSession`                                          |
 | Group configuration             | Cluster defaults + ordered template layers                      |
-| Service (`Lobby-1`)             | Pod (`lobby-1`)                                                 |
+| Service (`Lobby-1`)             | `MinecraftServer` / `MinecraftProxy` (`lobby-1`) and its Pod    |
 | Bridge module / Driver API      | Java agent API (player & service API) + NATS (channel messages) |
 | REST module / web interface     | `webui` (SvelteKit)                                             |
 | SyncProxy (MOTD, maintenance)   | Velocity plugin features (later)                                |
@@ -82,65 +83,82 @@ networks.
 ## Components
 
 ```
-                  ┌──────────────────────── control plane ─────────────────────────┐
- kubectl / GitOps │  operator (Rust)         builder (Kotlin)      gateway (Rust)   │
- web UI ────────▶ │  • CRDs → Pods, Svcs,    • resolve versions    • stateless      │
-                  │    PVCs, Secrets, NetPol • fetch + cache       • restricted,    │
-                  │  • fleet scaling         • build images (Jib)    deduplicated   │
-                  │  • creates Builds ─────▶ • push ──┐              k8s access     │
-                  └───────┬───────────────────────────┼─────────────────▲──────────┘
-                          │ manages pods,             ▼                 │ ConnectRPC
-                          │ calls agents      internal registry         │ (agents → gateway)
-                          │                          │ pull (kubelet)   │
-               ┌──────────▼───────────┐       ┌──────▼──────────────────┴───────┐
-  players ───▶ │ Proxy pod (Velocity) │ ────▶ │ Server pod (Paper)              │
-               │  java agent          │ route │  init: provisioner (same image) │
-               │  + Velocity plugin   │       │  main: java @argfile            │
-               └──────────┬───────────┘       │        java agent + Paper plugin │
-                          │                   └────────────────┬────────────────┘
-                          └──── NATS / JetStream (messages) ───┘
+ kubectl / GitOps ──┐
+ web UI ────────────┤ custom resources
+                    ▼
+ ┌─────────────────────── Kubernetes API ────────────────────────┐
+ │ spec: what should run          status: what is running        │
+ └──▲──────────────▲───────────────────────────────▲─────────────┘
+    │ reconcile    │ claim MinecraftBuild          │ own status, hints,
+    │              │                               │ server list
+ ┌──┴───────┐   ┌──┴───────┐ push  ┌──────────┐    │
+ │ operator │   │ builder  │──────▶│ registry │    │
+ └──────────┘   └──────────┘       └────┬─────┘    │
+                                        │ pull     │
+              ┌─────────────────────────▼──────────┴───────────┐
+              │ server / proxy pod                             │
+              │  init:    provisioner (exits)                  │
+              │  sidecar: nautilus sidecar ◀─ localhost ─┐     │
+              │  main:    java @argfile                  │     │
+              │             Java agent ──────────────────┘     │
+              │             + Paper / Velocity plugin          │
+              └────────────────────┬───────────────────────────┘
+                                   │ sidecar only
+                            NATS / JetStream
+
+ players ──▶ proxy pod (Velocity) ──▶ server pod (Paper)
 ```
 
 | Component     | Language     | Location               | Responsibility                                                                                          |
 |---------------|--------------|------------------------|---------------------------------------------------------------------------------------------------------|
 | `crds`        | Rust         | `lib/crds`             | API types — single source of truth. Generates the CRD YAML, from which Kotlin types are generated for the builder. |
-| `operator`    | Rust         | `services/operator`    | Reconciles CRDs, creates `MinecraftBuild`s, creates/deletes pods for fleets, scales them. Leader-elected. |
+| `operator`    | Rust         | `services/operator`    | Reconciles CRDs: turns fleets into servers and proxies, those into pods, creates `MinecraftBuild`s, scales, assigns allocations. Leader-elected. |
 | `builder`     | Kotlin       | `services/builder`     | Watches `MinecraftBuild`s: resolves and fetches sources, builds images with Jib, pushes them, checks for updates. |
-| `gateway`     | Rust         | `services/gateway`\*   | Stateless, horizontally scaled. The agents' restricted and deduplicated endpoint to Kubernetes: serves reads from shared watch caches, performs the few writes agents may do. See [Gateway](#gateway). |
+| `sidecar`     | Rust         | `services/sidecar`\*   | Runs next to every server/proxy JVM. The pod's only connection to Kubernetes and NATS: writes the resource's status, passes hints to the agent, serves the pod's management API. See [Sidecar](#sidecar). |
 | `provisioner` | Rust         | `services/provisioner` | Init container in every server/proxy pod: prepares the data volume and the launch arguments, then exits. |
-| `agent`       | Kotlin       | `services/agent`       | Generic Java agent attached to every server/proxy JVM. Starts the server, owns the lifecycle, collects JVM metrics, serves the pod's endpoint (ConnectRPC server), reaches Kubernetes through the gateway and provides the Java/Kotlin API. See [Agent](#agent). |
+| `agent`       | Kotlin       | `services/agent`       | Generic Java agent attached to every server/proxy JVM. Starts the server, owns the lifecycle, collects JVM metrics, serves health and metrics, provides the Java/Kotlin API, and reaches the platform through the sidecar. See [Java agent](#java-agent). |
 | platform plugins | Kotlin    | `services/agent/{paper,velocity}` | Thin adapters: register the platform's features, services and metrics with the agent API and report readiness. The Paper plugin must be Folia-safe. |
-| `workspace`   | Rust         | `services/workspace`\* | Optional. Hosts the built-in template repositories (git, LFS), drafts, SFTP, and saves edit sessions; also runs as the sidecar of edit-session pods. See [Workspace](#workspace). |
-| `webui`       | TypeScript (SvelteKit) | `services/webui`\* | Optional web interface for admins. Calls the Kubernetes API (custom resources) and the Nautilus APIs directly. See [Web UI](#web-ui). |
-| protocol      | Protobuf, ConnectRPC | `proto/`       | All RPC contracts (agent server API, gateway API). ConnectRPC is gRPC-compatible. JVM code is generated with buf, Rust code in `build.rs`. |
+| `workspace`   | Rust         | `services/workspace`\* | Hosts the built-in template repositories (git, LFS), drafts, SFTP, and saves edit sessions; also runs as an extra container in edit-session pods. See [Workspace](#workspace). |
+| `webui`       | TypeScript (SvelteKit) | `services/webui`\* | Web interface for admins. Calls the Kubernetes API (custom resources) and the Nautilus APIs directly. See [Web UI](#web-ui). |
+| protocol      | Protobuf, ConnectRPC | `proto/`       | All RPC contracts (agent ↔ sidecar, the pod management API). ConnectRPC is gRPC-compatible. JVM code is generated with buf, Rust code in `build.rs`. |
 
-\* Not created yet. The gateway can start as a subcommand of the operator binary (deployed
-separately) and be split out later.
+\* Not created yet. The sidecar and the provisioner can be one binary with two modes, since both
+run in the same pods and ship in the same base image.
 
 One installation serves every network in the Kubernetes cluster; state is partitioned by
 `MinecraftCluster`.
 
 ### Installation
 
-One Helm chart installs everything. The **core** is what a network needs to run; everything
-else is installed by default and can be disabled (opt-out). Third-party parts can also be
-replaced by an existing installation — two copies of the same operator in one cluster would
-fight over the same CRDs.
+One Helm chart installs everything as one platform. Third-party parts can be replaced by an
+existing installation — two copies of the same operator in one cluster would fight over the
+same CRDs.
 
-| Part              | Role                                                         | Core | Without it                                 |
-|-------------------|--------------------------------------------------------------|------|--------------------------------------------|
-| operator, builder, gateway | Control plane                                       | yes  | —                                          |
-| OCI registry (zot) | Server images built by the builder                          | yes  | Admins bring their own registry            |
-| NATS + JetStream  | Messaging between agents and the control plane               | yes  | Admins bring their own NATS                |
-| `workspace`       | Built-in template repositories, SFTP, edit sessions          | no   | Templates from external git repos or OCI images; no edit sessions |
-| `webui`           | Web interface                                                | no   | Manage with `kubectl` / GitOps             |
-| CloudNativePG     | PostgreSQL: web UI accounts, PostgreSQL data services        | no   | Existing CloudNativePG or an external PostgreSQL for the web UI; no PostgreSQL data services |
-| mariadb-operator  | MariaDB data services                                        | no   | Existing mariadb-operator, or no MariaDB data services |
-| Valkey backend    | Valkey data services                                         | no   | No Valkey data services                    |
+| Part              | Role                                                         | Can be replaced or left out                |
+|-------------------|--------------------------------------------------------------|--------------------------------------------|
+| operator, builder | Control plane                                                | No                                         |
+| `workspace`       | Built-in template repositories, SFTP, edit sessions          | No (external git repos and OCI images work next to it) |
+| `webui`           | Web interface                                                | No (`kubectl` and GitOps work next to it)  |
+| OCI registry (zot) | Server images built by the builder                          | Replaceable by an existing registry        |
+| NATS + JetStream  | Messages between servers, shared live data                   | Replaceable by an existing NATS            |
+| CloudNativePG     | PostgreSQL: web UI accounts, PostgreSQL data services        | Replaceable by an existing CloudNativePG; the web UI also accepts an external PostgreSQL |
+| mariadb-operator  | MariaDB data services                                        | Replaceable, or left out: no MariaDB data services |
+| Valkey backend    | Valkey data services                                         | Can be left out: no Valkey data services   |
 
-The operator detects which optional parts are present (e.g. by their CRDs) and reports a
-clear status condition when a resource needs one that is missing, instead of failing
-silently.
+When a resource needs a database engine that is not installed, the operator reports a clear
+status condition instead of failing silently.
+
+What an outage costs:
+
+| Down                  | Still works                                                | Stops                                        |
+|-----------------------|------------------------------------------------------------|----------------------------------------------|
+| operator              | Running servers, joining, status, proxy registration       | Scaling, replacing pods, rollouts, allocation |
+| Kubernetes API        | Running servers; proxies keep their last known server list | Any change                                   |
+| builder               | Everything running, new pods from existing images          | New builds                                   |
+| registry              | Everything running, new pods on nodes that cached the image | New pods on other nodes, new builds         |
+| NATS                  | Servers, joining, scaling                                  | Channel messages, network-wide player lookup |
+| workspace             | Everything running, existing images                        | Editing templates, builds from built-in templates |
+| web UI, PostgreSQL    | Everything except the web UI and plugins using that PostgreSQL | The web UI, those plugins                |
 
 ## Resource model
 
@@ -149,15 +167,17 @@ API group `nautilus.phyrone.de`, version `v1alpha1`. All resources are namespace
 | Kind                   | Purpose                                                                                                        |
 |------------------------|----------------------------------------------------------------------------------------------------------------|
 | `MinecraftCluster`     | A network. Owns the Velocity forwarding secret, network-wide defaults (JVM flags, templates) and its NetworkPolicy. |
-| `MinecraftProxyFleet`  | Velocity proxies of a network, exposed via a `LoadBalancer`/`NodePort` Service.                                |
-| `MinecraftServerFleet` | Interchangeable, ephemeral servers (lobbies, minigames). Min/max replicas and a scaling policy.                |
-| `MinecraftServer`      | A single named, persistent server (e.g. survival), backed by a Pod and a PVC.                                  |
+| `MinecraftProxyFleet`  | A set of interchangeable proxies, exposed via a `LoadBalancer`/`NodePort` Service. Creates `MinecraftProxy`s.  |
+| `MinecraftProxy`       | One running Velocity proxy and its status. Created by a proxy fleet.                                           |
+| `MinecraftServerFleet` | Interchangeable, ephemeral servers (lobbies, minigames). Min/max replicas and a scaling policy. Creates `MinecraftServer`s. |
+| `MinecraftServer`      | One server and its status. Created by a fleet (ephemeral) or by an admin (persistent, e.g. survival, with a PVC). |
+| `MinecraftServerAllocation` | A request for a server from a fleet, e.g. for a match. Answered by the operator. See [Allocation](#allocation). |
 | `MinecraftTemplate`    | A reusable layer of files: git or OCI (baked in at build time), or ConfigMap (applied at runtime).             |
 | `MinecraftBuild`       | One image build: the inputs, the resolved lock and the resulting image digest. Created by the operator.        |
 | `MinecraftEditSession` | A server outside any fleet for editing one template in-game; saving commits its changes. See [Edit sessions](#edit-sessions). |
 | `MinecraftDataService` | A database for plugins (PostgreSQL, MariaDB, Valkey), bound to networks, fleets or servers. See [Data services](#data-services). |
 
-Every fleet and server references its network via `spec.cluster`. Every resource reports
+Every fleet, server and proxy references its network via `spec.cluster`. Every resource reports
 `status.conditions` and `status.observedGeneration`, and emits Events.
 
 ### Scoping and sharing
@@ -169,7 +189,7 @@ namespace, others belong to one network:
 |-------------------------------------------------------------|--------------------------------------------------------|
 | `MinecraftTemplate`s (any network may use them)             | Velocity forwarding secret                             |
 | `MinecraftBuild`s (identical inputs → one build, one image) | NetworkPolicy (only its proxies may reach its servers) |
-| `MinecraftDataService`s (bound where needed)                | Gateway scope (an agent only sees and changes its own network) |
+| `MinecraftDataService`s (bound where needed)                | NATS account (a network cannot read another's messages)  |
 
 The builder's download and layer cache is installation-wide: it is content-addressed and
 holds public artifacts, so sharing it across namespaces is safe. Private inputs (template
@@ -178,17 +198,55 @@ repositories, credentials) are only read from the build's own namespace.
 Objects created per network are prefixed with the cluster name and carry the
 `nautilus.phyrone.de/cluster` label.
 
+Networks in one namespace are separated from each other's traffic, not from each other's
+metadata: Kubernetes RBAC cannot restrict reads by label, so a sidecar could list the servers of
+every network in its namespace. Networks that must not see each other belong in separate
+namespaces.
+
 ### Owned objects
 
-- **Fleets:** the operator creates Pods directly (owner = fleet). Pods get CloudNet-style
-  ordinal names (`lobby-1`, `lobby-2`, …), reusing the lowest free number.
-- **`MinecraftServer`:** one Pod plus one PVC. The PVC is *retained* when the server is
-  deleted unless the spec asks otherwise — deleting a resource must never silently delete a
-  world.
-- **Proxy fleets:** Pods plus the public Service.
+Fleets never create pods themselves; every pod belongs to exactly one server or proxy resource:
+
+```
+MinecraftServerFleet ──▶ MinecraftServer ──▶ Pod (+ PVC if persistent)
+MinecraftProxyFleet  ──▶ MinecraftProxy  ──▶ Pod
+```
+
+- **Fleets** create `MinecraftServer`s with CloudNet-style ordinal names (`lobby-1`, `lobby-2`,
+  …), reusing the lowest free number. Fleet servers are ephemeral: once stopped, the resource
+  and its pod are deleted, and the fleet creates a new one if it needs it.
+- **`MinecraftServer`** owns one Pod of the same name. A server created by an admin is
+  persistent: it also has a PVC, and its pod is created again after it stops. The PVC is
+  *retained* when the server is deleted unless the spec asks otherwise — deleting a resource
+  must never silently delete a world.
+- **Proxy fleets** create `MinecraftProxy`s and own the public Service.
+- **Edit sessions** create a `MinecraftServer` of their own, which belongs to no fleet.
 - **Builds:** the operator creates a `MinecraftBuild` per distinct set of inputs and
   references its image digest from the pods it creates.
-- All writes use server-side apply with a single field manager.
+- All writes use server-side apply. The operator and the sidecar have a field manager each and
+  own separate fields (see [Status](#status)).
+
+### Status
+
+The status of a `MinecraftServer` or `MinecraftProxy` has two writers with separate fields:
+
+| Field                           | Written by | Content                                                       |
+|---------------------------------|------------|---------------------------------------------------------------|
+| `state`                         | sidecar    | Lifecycle state, reported by the agent. The operator sets it only while no sidecar runs |
+| `players.count`, `players.max`  | sidecar    | Player count and slots                                        |
+| `players.online`                | sidecar    | Name and UUID of each online player (servers only)            |
+| `conditions`, `observedGeneration`, `address` | operator | Including `Ready`, taken from the pod's readiness |
+
+- **State changes are written at once; player changes are batched** to at most one write every
+  few seconds per server. Player data in the status is therefore slightly old: good for
+  display and scaling, never the basis for a decision that must not be wrong.
+- **The player list is capped** so the object stays small; `players.count` is always exact.
+- **Proxies report only the count.** Every player on a proxy is also on a server, and a proxy's
+  list would be rewritten on every join and leave. Which proxy and server a player is on is
+  kept in NATS.
+- Fleets sum up the counts of their members in their own status.
+- Player names and UUIDs are personal data: whoever may read `MinecraftServer`s can see who is
+  online. They disappear with the resource and are not kept as history.
 
 ## Server lifecycle
 
@@ -198,25 +256,63 @@ Pending → Starting → Ready ⇄ InUse → Draining → Stopped
 
 | State      | Meaning                                                                  |
 |------------|--------------------------------------------------------------------------|
-| `Pending`  | Pod created, not scheduled, or the provisioner is running.               |
+| `Pending`  | Resource created; the pod is not scheduled or the provisioner is running. |
 | `Starting` | Server process is booting.                                               |
 | `Ready`    | Accepts players; registered on the proxies.                              |
 | `InUse`    | Has players or is allocated (e.g. a running match).                      |
 | `Draining` | No new players; existing ones are moved away or the round finishes.      |
-| `Stopped`  | Process exited. Fleet pods are then deleted and replaced as needed.      |
+| `Stopped`  | Process exited. Fleet servers are deleted, persistent ones start again.  |
 
-The Java agent owns the state: it reports `Starting` as soon as the JVM runs, and `Ready`
-once the platform plugin (and any plugin that registered a readiness check) reports ready.
-It writes transitions through the gateway onto its own Pod (label
-`nautilus.phyrone.de/state`), so `kubectl get pods` shows it and the operator can act on it.
-Player counts stay in the agent, which serves them on request.
+The Java agent owns the state from `Starting` on: it reports `Starting` as soon as the JVM runs,
+and `Ready` once the platform plugin (and any plugin that registered a readiness check) reports
+ready. The sidecar writes it to the resource's `status.state`. The operator sets it only
+while there is no sidecar to do so: `Pending` when it creates the resource, and `Stopped` if the
+pod ended without reporting it.
 
-**Scaling rule:** scale-down only removes `Ready` pods without players. `InUse` pods are
-drained first. A fleet's scaling policy can keep a buffer of empty `Ready` servers.
+**Health:** crashes and hangs are handled by Kubernetes health checks, not by a lifecycle state.
+A failed readiness probe takes the server off the proxies; a failed liveness probe or a crash
+ends the pod, and the operator replaces it. Pods use `restartPolicy: Never`, so a
+replacement always starts with a new pod instead of a half-used `/data`. The liveness probe must
+tolerate long pauses (world generation, garbage collection).
 
-**Stopping:** the operator drains a pod by calling its agent *before* deleting it. After that,
-Kubernetes sends SIGTERM and the server shuts down (and saves) through its own shutdown hook.
-There is no supervisor process in the pod.
+**Scaling rule:** scale-down picks `Ready` servers without players first. A fleet's scaling policy
+can keep a buffer of empty `Ready` servers.
+
+### Draining
+
+The operator does not stop servers, it asks them to. It sets a drain hint in the spec
+(`spec.drain`: a reason and an optional deadline), the sidecar passes it to the agent, and the
+agent decides when and how to follow it:
+
+1. The agent moves to `Draining`: it stops accepting players and lets the round finish or moves
+   the players away. With the reason `ScaleDown` it may do nothing as long as players are on it.
+2. Once empty, the agent shuts the server down (saving through its own shutdown hook) and the
+   state becomes `Stopped`.
+3. The operator deletes the pod only once the server is `Stopped` or the deadline has passed.
+   Without a deadline it waits.
+
+So the status being a few seconds old is harmless: if a player joins just as the operator picks
+the server, the agent knows and the server keeps running. The operator can also withdraw a hint
+that has not been followed yet.
+
+**Shutdowns the operator did not start** (node drain, eviction, `kubectl delete pod`): a `preStop`
+hook tells the agent to drain, and the pod's grace period, set per fleet or server, gives it time.
+PodDisruptionBudgets keep evictions away from servers that are `InUse`. When a node is cordoned,
+the operator sends its servers a drain hint, so a node drain makes progress.
+
+**Proxies** drain the same way, but their players cannot simply be moved: the connection ends
+with the proxy. A draining proxy leaves the public Service at once, so it gets no new players, and
+waits for its players to leave until the deadline.
+
+### Allocation
+
+A plugin that needs a server (e.g. for a match) asks the agent API; the sidecar creates a
+`MinecraftServerAllocation` naming the fleet. The operator picks a `Ready` server without a drain
+hint, marks it as allocated in its spec and writes its name to the allocation's status; the
+server's agent then moves it to `InUse`. The
+operator is the only one that assigns, and the write fails if the server changed in the meantime
+(resourceVersion), so a server is never given out twice. If none is free, the allocation waits
+and the fleet scales up within its limits.
 
 ## Images, templates and provisioning
 
@@ -259,8 +355,7 @@ After a save, the workspace tells the operator about the new commit (an annotati
 `MinecraftTemplate`), the operator creates a new `MinecraftBuild`, and the change rolls out
 like any other image change (see [Rollouts](#rollouts)).
 
-The workspace is optional (installed by default). Without it, templates come from external
-git repositories or OCI images; nothing in the core depends on it. It is stateful (a single
+Templates can also come from external git repositories or OCI images. The workspace is stateful (a single
 replica with a volume) — the one place where template content lives outside CRDs and
 external repositories, so its volume must be backed up, or each repository mirrored to an
 external remote.
@@ -273,15 +368,15 @@ in-game. A `MinecraftEditSession` starts a server for editing one template:
 - It runs the same stack as a server or fleet it is based on (same build inputs), so the
   editor sees what players will see. The session records the template commit it started
   from.
-- It is **not part of a fleet**: never scaled, never drained, not in a fleet's pool. It is
+- It is **not part of a fleet**: never scaled down, not in a fleet's pool. It is
   registered on its network's proxies under its own name, for the admins who edit it, and
   keeps its data on a PVC until the session is deleted.
-- Its `/data` is also reachable over SFTP (the workspace sidecar in the session's pod), so
+- Its `/data` is also reachable over SFTP (a workspace container in the session's pod), so
   in-game and file edits go into the same save.
 - **Save** commits the session's changes to the template, like a draft:
-  1. the workspace asks the agent to flush and pause world saving (`save-all flush`,
+  1. the workspace asks the agent, through the pod's management API, to flush and pause world saving (`save-all flush`,
      `save-off`; the Paper plugin does this Folia-safe);
-  2. the sidecar diffs `/data` against the provisioner's manifest: changed and new files go
+  2. the workspace container diffs `/data` against the provisioner's manifest: changed and new files go
      to the edited template, files of other layers, installed software and plugins are
      never committed, and server-generated files (logs, caches, `session.lock`, …) are
      excluded by a default ignore list plus the template's `.gitignore`;
@@ -315,7 +410,7 @@ For each `MinecraftBuild` the builder:
 3. **Pre-patches paperclip** (`-Dpaperclip.patchonly=true`), so pods never download the
    Mojang server jar.
 4. **Assembles the image with Jib**, least-changing layers first, so fleets share layers:
-   JRE base + provisioner → server software → plugins → Java agent + platform plugin →
+   JRE base + provisioner + sidecar → server software → plugins → Java agent + platform plugin →
    templates (one layer each) → build-time config.
 5. **Pushes** it to the internal registry and reports the digest in the build's status.
 
@@ -324,23 +419,28 @@ already exists is skipped. The builder periodically re-resolves inputs according
 input's update policy (pinned, patch updates, latest); a changed lock produces a new image.
 Images no longer referenced by any build are garbage-collected.
 
-The base images (JRE per required Java version, plus the provisioner binary) are published
+The base images (JRE per required Java version, plus the provisioner and sidecar) are published
 by the project.
 
 ### Rollouts
 
 When a server's image or runtime ConfigMaps change (the operator puts their hash on the pod):
 
-- **Fleets:** new pods use the new version; old pods keep running and drain naturally.
-  No forced restarts.
+- **Fleets:** new servers use the new version; as they become `Ready`, old ones get a
+  drain hint without a deadline and keep running until they are empty. No forced restarts.
 - **Persistent servers:** the change applies on the next restart.
 
 ### Pod layout
 
 ```
 init container  provisioner   image: <build>@<digest>   volume /data (emptyDir or PVC)
+sidecar         sidecar       image: <build>@<digest>   Kubernetes token, NATS credentials
 main container  java @argfile image: <build>@<digest>   volume /data
 ```
+
+The sidecar is a native Kubernetes sidecar (an init container with `restartPolicy: Always`): it
+starts before the server and stops after it, so it can still write the final state. The pod's
+ServiceAccount token is not mounted automatically; it is projected into the sidecar only.
 
 The **provisioner** runs from the same image as the server, so it can see the baked files.
 It:
@@ -351,7 +451,7 @@ It:
 2. **Applies runtime layers** (ConfigMaps).
 3. **Patches configs** declaratively: set keys in `.properties`/YAML/TOML, replace
    placeholders with values from Secrets and the downward API (server name, addresses,
-   forwarding secret, gateway address).
+   forwarding secret).
 4. **Runs scripts** from templates, as an escape hatch for everything else.
 5. **Writes the JVM argfile**: memory from the pod's resources, flags, `-javaagent` for the
    Nautilus agent, and the server to start.
@@ -359,7 +459,7 @@ It:
 
 The **main container** runs `java @argfile` directly. The Java agent starts the server and
 serves everything that needs the running server — health and readiness probes, metrics,
-the API (see [Agent](#agent)).
+the API (see [In the pod](#in-the-pod)).
 
 ### Builder cache and concurrency
 
@@ -395,29 +495,44 @@ nodes (see [Open questions](#open-questions)).
 
 - **Protocol:** all RPC is ConnectRPC (gRPC-compatible), defined in `proto/`. Bidirectional
   streams need HTTP/2, which is available inside the cluster.
-- **Agents are servers.** Each agent serves a ConnectRPC API in its pod. Whoever needs
-  something from a running server calls it: the operator drains pods and reads player counts
-  for scaling; other agents call it for cross-network features.
-- **Agent → gateway:** agents call the gateway for everything that lives in Kubernetes —
-  watching the network's servers, writing their own lifecycle state.
-- **Authentication:** agents present their projected ServiceAccount token. The gateway checks
-  it with the TokenReview API and maps the pod to its network. No shared secrets.
-- **Proxy registration:** the Velocity plugin watches the network's servers through the
-  gateway and registers and unregisters them dynamically. There is no static server list in
-  `velocity.toml`.
-- **Operator → agents:** drain, player counts. Lifecycle states the operator reads from the
-  Pods.
-- **Operator ↔ builder:** only through `MinecraftBuild` resources.
-- **Messaging:** chosen per case.
-  - *Direct call* (ConnectRPC) when the target is known and an answer is needed — e.g.
-    "drain this pod", "send this player to server X".
-  - *NATS* (core) for fan-out and fire-and-forget — channel messages between plugins,
-    events.
-  - *NATS JetStream* when messages or data must survive — durable event streams, work
-    queues, and key/value buckets for shared live data such as player locations.
+- **The Kubernetes API is where the parts meet.** The operator, the builder and the pods do not
+  call each other; they read and write resources. Operator ↔ builder goes through
+  `MinecraftBuild`, operator → server through the spec (drain hint, allocation), server →
+  operator through the status.
+- **Sidecar → Kubernetes:** writes its own resource's status and watches that resource for hints.
+  Sidecars of proxies also watch their network's servers. Sidecars of servers do not — with
+  every server watching every other, each change would be sent to every pod. They look servers up
+  on request.
+- **Proxy registration:** the Velocity plugin gets the network's servers from its sidecar and
+  registers those that are `Ready` or `InUse` and whose `Ready` condition is true. There is no
+  static server list in `velocity.toml`.
+- **Agent ↔ sidecar:** ConnectRPC over localhost. Neither side is reachable this way from outside
+  the pod.
+- **Calls into a running server** (web UI: console, commands; workspace: pause saving; other
+  sidecars: "send this player to server X") go to the pod's management API, served by the
+  sidecar.
+- **Messaging:** sidecars connect to NATS on behalf of their agents.
+  - *NATS* (core) for fan-out and fire-and-forget — channel messages between plugins, events.
+  - *NATS JetStream* when messages or data must survive — durable event streams, work queues,
+    and key/value buckets for shared live data such as player locations. Proxies write the
+    locations of their players and refresh them; entries expire, so a crashed proxy leaves no
+    stale players behind.
 
-  Each network gets its own isolated NATS namespace (subject prefix or account), so a
-  network can never read another network's messages.
+  Each network has its own NATS account, so a network can never read another network's messages.
+  Its credentials are in a Secret created by the operator and mounted into the sidecar only.
+
+### Authentication
+
+- **Sidecar → Kubernetes:** the pod's ServiceAccount token. RBAC allows reading servers and
+  proxies, patching their `status` and creating allocations, all in the pod's own namespace.
+- **Only its own resource:** RBAC alone would let a pod patch any server's status. A
+  ValidatingAdmissionPolicy, installed with the chart, compares the pod name in the token with
+  the name of the resource (they are the same) and rejects everything else, as well as changes to
+  the fields the operator owns and allocations for another network.
+- **Callers → management API:** callers present a short-lived ServiceAccount token issued for
+  this purpose (its own audience). The sidecar verifies it offline against the cluster's public
+  signing keys and checks who is calling: the web UI and the workspace, or a pod of the same
+  network. No shared secrets.
 
 ## Where data lives
 
@@ -426,28 +541,33 @@ nodes (see [Open questions](#open-questions)).
 | Desired state (networks, fleets, servers, templates)    | CRDs (etcd)                                 |
 | Template content                                        | Git repositories (built-in or external), OCI images, ConfigMaps |
 | Unsaved template edits                                  | Workspace drafts, edit-session PVCs         |
-| Lifecycle state (low frequency)                         | Pod labels/conditions (etcd), via the gateway |
-| Live data of one server (players, TPS, …)               | That server's agent, served on request      |
-| Shared live data (e.g. player → server)                 | NATS JetStream key/value                    |
+| Lifecycle state, player count, online players           | Status of the server or proxy (etcd), written by its sidecar |
+| High-frequency data of one server (TPS, memory, …)      | That server's agent, as metrics or on request |
+| Shared live data (player → proxy and server)            | NATS JetStream key/value, expiring          |
 | Messages and events                                     | NATS / JetStream                            |
 | Web UI accounts and sessions                            | PostgreSQL (CloudNativePG)                  |
-| Durable data of optional features (history, audit, …)   | PostgreSQL (CloudNativePG)                  |
+| Durable data that is neither desired nor live state (history, audit, …) | PostgreSQL (CloudNativePG)                  |
 | Plugin data (permissions, economy, stats, …)            | Data services (PostgreSQL, MariaDB, Valkey) |
 
-## Gateway
+## In the pod
 
-The gateway is the agents' only endpoint to Kubernetes. It is **stateless** — it holds only
-caches, which any replica rebuilds on start — so it runs as a normal horizontally scaled
-Deployment.
+### Sidecar
 
-- **Restricted:** it exposes a small, purpose-built API instead of the Kubernetes API. An
-  agent only sees its own network and may only change its own pod (lifecycle state). The
-  broad RBAC stays with the gateway, never with agent pods.
-- **Deduplicated:** reads are served from shared watch caches. Thousands of agents watching
-  their network's servers cost one watch per gateway replica on the API server, not one per
-  agent.
+The sidecar is the pod's only connection to the platform, similar to the SDK server of Agones. It
+exists because the JVM is not a safe place for credentials: every plugin can read what the server
+can read. It:
 
-## Agent
+- **writes the status** of the pod's server or proxy, batching player updates;
+- **watches the resource** and passes drain hints and allocations to the agent;
+- **provides the network's servers** to the Velocity plugin, and lookups to plugins;
+- **connects to NATS** for channel messages, events and player locations;
+- **serves the pod's management API** and authenticates its callers.
+
+The agent can only do through the sidecar what its pod is allowed to do. A malicious plugin can
+misreport its own server, but not touch another one.
+
+The sidecar holds no state of its own. If it restarts, it reads the resource and asks the agent
+for the current state; the server keeps running meanwhile.
 
 ### Java agent
 
@@ -456,11 +576,12 @@ the argfile. It is generic — nothing in it is specific to Paper or Velocity. I
 
 - **starts the server** — it runs before the platform and then launches it, so it is up
   (and reporting `Starting`) before the platform has loaded;
-- **owns the lifecycle state** and writes it through the gateway;
+- **owns the lifecycle state** and reports it to the sidecar, together with the players;
+- **follows hints** (drain, allocation) and decides when the server stops;
 - **collects generic metrics** (memory, GC, threads, CPU);
 - **has JVM instrumentation access** (`java.lang.instrument`) for hooks where no platform
   API exists;
-- **serves the pod's endpoint** — the agent's ConnectRPC server (below);
+- **serves health and metrics**, and the API the sidecar calls;
 - **provides the Java/Kotlin API** used by the platform plugins and third-party plugins.
 
 **Class loading:** the agent jar is on the system class path, which every plugin class
@@ -472,22 +593,22 @@ loaded in an isolated class loader, so they never clash with the versions plugin
 
 The Paper and Velocity plugins are thin adapters. They use the agent API to register what
 the platform provides — features, services, metrics (players, TPS/MSPT, …) — and report the
-server ready. The Velocity plugin also registers the network's servers, which it watches through the
-gateway.
+server ready. The Velocity plugin also registers the network's servers, which it gets from the
+sidecar.
 The Paper plugin must be Folia-safe (region/entity schedulers, no single main thread).
 
 Supporting a new platform means writing a new adapter plugin, not a new agent.
 
-### Endpoint
+### Endpoints
 
-One HTTP server per pod, served by the Java agent. It is the pod's only management
-interface:
-
-- **Health and readiness** — used by the Kubernetes probes. Readiness follows the lifecycle
-  (`Ready`/`InUse` only).
-- **Metrics** — Prometheus format: the agent's JVM metrics plus everything plugins registered.
-- **API** — ConnectRPC, for interacting with the running server or proxy (e.g. players,
-  commands, state).
+- **Health and readiness** (agent) — used by the Kubernetes probes. Readiness follows the
+  lifecycle (`Ready`/`InUse` only). The agent serves them itself, so a restarting sidecar never
+  makes a server look unhealthy.
+- **Metrics** (agent) — Prometheus format: the agent's JVM metrics plus everything plugins
+  registered.
+- **Management API** (sidecar) — ConnectRPC, for interacting with the running server or proxy
+  (e.g. players, console, commands). The sidecar authenticates the caller and forwards the call
+  to the agent, whose own API listens on localhost only.
 
 ### Developer API
 
@@ -498,7 +619,7 @@ API:
 - list servers and fleets of the network, with state and player counts
 - look up a player (which proxy, which server)
 - send a player to a server or to a fleet ("any free lobby")
-- request a server from a fleet (allocation, e.g. for a match)
+- request a server from a fleet ([allocation](#allocation), e.g. for a match)
 - publish/subscribe channel messages across the network
 - lifecycle events (server started, player joined network, …)
 
@@ -507,14 +628,15 @@ API:
 A SvelteKit app, deployed in the cluster as its own service and exposed to admins (e.g.
 via Ingress). Its server side talks directly to:
 
-- the **Kubernetes API**, for everything declarative — creating and editing networks,
-  fleets, servers and templates means writing the custom resources, exactly as `kubectl`
-  or GitOps would;
-- the **Nautilus control plane** (ConnectRPC), for everything live — server state,
-  players, consoles, commands.
+- the **Kubernetes API**, for everything declarative and for state — creating and editing
+  networks, fleets, servers and templates means writing the custom resources, exactly as
+  `kubectl` or GitOps would; server state and online players come from the status;
+- the **management API of a pod** (ConnectRPC), for interacting with a running server —
+  console, commands;
+- the **workspace**, for template drafts and edit sessions.
 
-The web UI is optional (installed by default). Nothing in the core depends on it:
-everything it does can be done with `kubectl` or GitOps.
+The web UI is part of the platform, but not a gatekeeper: resources can always be managed with
+`kubectl` or GitOps as well.
 
 **Accounts:** [better-auth](https://www.better-auth.com/), with drizzle on
 [postgres.js](https://github.com/porsager/postgres), storing users and sessions in
@@ -529,8 +651,8 @@ its service account is powerful, which makes the web UI a high-value target.
 
 Many plugins need a database — permissions (LuckPerms), economy, statistics — most of them
 MySQL/MariaDB, some PostgreSQL or Redis-compatible. Nautilus provides these as **data
-services** that admins create in the web UI (or as YAML) and bind to servers. Each engine is
-optional (installed by default); a data service whose engine is not installed gets a status
+services** that admins create in the web UI (or as YAML) and bind to servers. Each engine can
+be left out; a data service whose engine is not installed gets a status
 condition saying so.
 
 | Engine                      | Run by                           |
@@ -560,32 +682,35 @@ Proposed model:
 
 ## Networking and security
 
-- Only proxies (to players) and the web UI (to admins, if installed) are exposed outside the
-  cluster.
+- Only proxies (to players) and the web UI and workspace SFTP/git (to admins) are exposed outside
+  the cluster.
   Servers and data services get internal Services only.
 - A per-network NetworkPolicy lets only that network's proxies reach its servers' game port.
-  The agent's endpoint is reachable only by what needs it (probes, metrics scraping, the
-  control plane, the web UI, agents of the same network).
+  The management API is reachable only by the web UI, the workspace and pods of the same network;
+  health and metrics only by probes and scraping.
 - Servers run in offline mode behind Velocity *modern forwarding*, using the network's secret.
   A server must never be reachable without forwarding.
-- The operator, builder and gateway hold the only broad RBAC. Agent pods need none.
+- The operator holds the broad RBAC; the builder and the web UI are limited to what they need.
+  Server and proxy pods may only write their own status, and the JVM has no token at all
+  (see [Authentication](#authentication)).
 - Server images live only in the internal registry; the project never publishes images that
   contain Minecraft server software.
 
 ## Milestones
 
 1. **Foundations** — remove legacy modules, reshape the CRDs to this model, add leader
-   election, status conditions, RBAC and a Helm chart with the core (including the
-   registry). Optional parts join the chart with their milestones, opt-out from the start.
+   election, status conditions, RBAC and a Helm chart with operator, builder and registry.
+   The other parts join the chart with their milestones.
 2. **Images** — base images, Rust provisioner, builder with `MinecraftBuild` (Paper,
    Velocity, Modrinth/Hangar plugins, git templates).
 3. **Static network** — `MinecraftCluster` (forwarding secret, NetworkPolicy),
-   `MinecraftProxyFleet`, persistent `MinecraftServer`, gateway, Java agent, Paper and
-   Velocity plugins with dynamic proxy registration. *A player can join a server through the proxy.*
-4. **Dynamic fleets** — `MinecraftServerFleet` with lifecycle-aware scaling, draining and
-   rollouts; ConfigMap runtime layers; OCI templates.
-5. **Developer API** — NATS, player lookup, send player, allocation, channel messaging,
-   events.
+   `MinecraftProxyFleet` and `MinecraftProxy`, persistent `MinecraftServer`, sidecar with status
+   and admission policy, Java agent, Paper and Velocity plugins with dynamic proxy registration.
+   *A player can join a server through the proxy.*
+4. **Dynamic fleets** — `MinecraftServerFleet` creating `MinecraftServer`s, lifecycle-aware
+   scaling, drain hints and rollouts; ConfigMap runtime layers; OCI templates.
+5. **Developer API** — NATS, player lookup, send player, `MinecraftServerAllocation`, channel
+   messaging, events.
 6. **Web UI** — accounts (better-auth), manage networks, fleets, servers and templates; live
    state, consoles.
 7. **Workspace** — built-in template repositories with LFS, drafts in the web UI and over
@@ -610,17 +735,19 @@ Where the code stands relative to the target (last reviewed 2026-09-29):
 | `builder`                       | Stub (Kotlin, Jib and JGit dependencies present).                                                          |
 | `agent`                         | Empty plugin shells (Paper, Velocity, BungeeCord). No Java agent yet.                                      |
 | web UI                          | Not started.                                                                                               |
-| gateway, protocol               | Not started. `proto/` holds a gRPC placeholder (grpc-java/grpc-kotlin); to move to ConnectRPC with buf.    |
+| sidecar, protocol               | Not started. `proto/` holds a gRPC placeholder (grpc-java/grpc-kotlin); to move to ConnectRPC with buf.    |
 | Legacy, to be removed           | `agent:bungee`, `lib:k8s`, `lib:app-commons`, `lib:api-client`.                                            |
 
 ## Open questions
 
 - **Registry exposure:** how the bundled zot registry is reachable from the nodes (e.g.
   hostPort plus a containerd mirror config, or NodePort/Ingress with TLS).
-- **Agent API:** who may call it (operator, other agents, admins, external tools), and how
-  callers are authenticated.
-- **NATS authentication:** how agents authenticate to NATS without shared secrets — e.g.
-  NATS auth callout handled by the gateway, validating the same ServiceAccount tokens.
+- **NATS accounts:** how the operator creates an account per network in a running NATS (JWT
+  accounts with a resolver, or generated server configuration), also for an existing NATS.
+- **Player updates and etcd:** the batching interval and the cap of the player list need numbers
+  from a load test (writes per second, and watch traffic to proxies and the web UI).
+- **Builder isolation:** pre-patching paperclip runs a downloaded jar inside the builder, next to
+  its registry credentials. Should it run in a separate Job without credentials?
 - **Web UI → Kubernetes authorization:** should the web UI impersonate a Kubernetes group
   per role (e.g. `nautilus:admin`, `nautilus:viewer`), so Kubernetes RBAC stays the final
   check even if the web UI has a bug?
@@ -628,13 +755,12 @@ Where the code stands relative to the target (last reviewed 2026-09-29):
   itself (StatefulSet, optionally with replication)?
 - **Data service model:** CRD naming and shape; one shared `MinecraftDataService` with many
   databases (proposed) vs. one server per binding.
-- Allocation API shape: an agent/gateway call, or also a `MinecraftServerAllocation` resource?
 - Worlds: plain template content, or their own concept with reset/persist policies? Today an
   edited template world never reaches an existing persistent server — should a persistent
   server be able to take a new template world (replace, keeping a backup), or be edited in
   place (e.g. maintenance mode plus SFTP on the server itself)?
 - **Workspace authentication:** SFTP and git logins use web UI accounts (keys and tokens
-  managed there) — what do admins use when the web UI is disabled (e.g. keys from a Secret)?
+  managed there) — is there a fallback while the web UI is down (e.g. keys from a Secret)?
 - **Drafts:** one shared draft per template (proposed, like CloudNet), or one per user?
 - **LFS retention:** when are LFS objects no longer referenced by kept history deleted?
 - **Edit session access:** how the proxies restrict an edit session to its editors (a
