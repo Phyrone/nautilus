@@ -12,8 +12,8 @@ repositories {
 dependencies {
     implementation(project(":agent:shared"))
 
-    compileOnly("com.velocitypowered:velocity-api:3.5.1")
-    kapt("com.velocitypowered:velocity-api:3.5.1")
+    compileOnly("com.velocitypowered:velocity-api:4.4.2")
+    kapt("com.velocitypowered:velocity-api:4.4.2")
 
     // Coroutines
     implementation(libs.bundles.mcroutines.velocity)
